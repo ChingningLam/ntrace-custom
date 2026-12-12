@@ -207,10 +207,141 @@ if [ "$SKIP_DOWNLOAD" -eq 0 ]; then
 
     chmod 0755 "${TMP_DIR}/${ASSET_NAME}"
     mv -f "${TMP_DIR}/${ASSET_NAME}" "$BIN_PATH"
-    ln -sf "$BIN_PATH" "$SHORT_BIN_PATH"
     printf '%s\n' "$LATEST_TAG" > "$VERSION_FILE"
-    log "Installed ${BIN_PATH} and symlink ${SHORT_BIN_PATH} (${LATEST_TAG})."
+    log "Installed ${BIN_PATH} (${LATEST_TAG})."
 fi
+
+# Install smart /usr/bin/nt wrapper that auto-detects ImmortalWrt physical WAN to bypass proxy TUN.
+rm -f "$SHORT_BIN_PATH"
+cat > "${TMP_DIR}/nt" <<'NT_WRAPPER_EOF'
+#!/bin/sh
+# Smart wrapper for NextTrace on ImmortalWrt:
+# Automatically binds traceroute probes (-D) to the physical WAN interface so
+# proxy TUN interfaces (e.g. Mihomo/OpenClash/Sing-box) do not swallow hops.
+
+CONF_FILE="${NEXTTRACE_CONFIG:-/etc/nexttrace.conf}"
+BIN="/usr/bin/nexttrace"
+
+read_conf_dev() {
+    [ -f "$CONF_FILE" ] || return 0
+    awk '
+        BEGIN { sq = sprintf("%c", 39) }
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        {
+            line = $0
+            sub(/^[[:space:]]*export[[:space:]]+/, "", line)
+            idx = index(line, "=")
+            if (idx == 0) next
+            ck = substr(line, 1, idx - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", ck)
+            if (ck == "DEV") {
+                cv = substr(line, idx + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", cv)
+                if ((substr(cv, 1, 1) == "\"" && substr(cv, length(cv), 1) == "\"") ||
+                    (substr(cv, 1, 1) == sq && substr(cv, length(cv), 1) == sq)) {
+                    cv = substr(cv, 2, length(cv) - 2)
+                }
+                val = cv
+            }
+        }
+        END { if (val != "") print val }
+    ' "$CONF_FILE"
+}
+
+ubus_l3_device() {
+    iface="$1"
+    command -v ubus >/dev/null 2>&1 || return 0
+    ubus call "network.interface.${iface}" status 2>/dev/null | awk '
+        /"l3_device"[[:space:]]*:[[:space:]]*"/ {
+            s = $0
+            sub(/.*"l3_device"[[:space:]]*:[[:space:]]*"/, "", s)
+            sub(/".*/, "", s)
+            if (s != "") { print s; exit 0 }
+        }
+    '
+}
+
+is_virtual_dev() {
+    case "$1" in
+        ""|lo|tun*|utun*|tap*|Meta*|meta*|mihomo*|clash*|sing*|xray*|v2ray*|wg*|tailscale*|zt*|docker*|veth*|br-*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+route_default_dev() {
+    family="$1"
+    command -v ip >/dev/null 2>&1 || return 0
+    for d in $(ip "$family" route show table main default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev" && i < NF) print $(i+1)}'); do
+        if ! is_virtual_dev "$d"; then
+            printf '%s\n' "$d"
+            return 0
+        fi
+    done
+}
+
+# Respect explicit source/device/help/version flags from caller.
+IS_IPV6=0
+TARGET=""
+if [ "$#" -eq 0 ]; then
+    exec "$BIN"
+fi
+for arg in "$@"; do
+    case "$arg" in
+        -D|--dev|--dev=*|-s|--source|--source=*|-h|--help|-V|--version|--list)
+            exec "$BIN" "$@"
+            ;;
+        -6|--ipv6)
+            IS_IPV6=1
+            ;;
+        -*)
+            ;;
+        *)
+            TARGET="$arg"
+            ;;
+    esac
+done
+
+# Do not force WAN egress for local LAN targets.
+case "$TARGET" in
+    10.*|127.*|192.168.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|fe80:*|fc*|fd*|::1|localhost)
+        exec "$BIN" "$@"
+        ;;
+    *:*)
+        IS_IPV6=1
+        ;;
+esac
+
+DEV="${NEXTTRACE_DEV:-$(read_conf_dev)}"
+case "$DEV" in
+    none|NONE|off|OFF|false|FALSE)
+        exec "$BIN" "$@"
+        ;;
+esac
+
+if [ -z "$DEV" ]; then
+    if [ "$IS_IPV6" -eq 1 ]; then
+        DEV="$(ubus_l3_device wan6)"
+        [ -n "$DEV" ] || DEV="$(ubus_l3_device wan)"
+        [ -n "$DEV" ] || DEV="$(route_default_dev -6)"
+    else
+        DEV="$(ubus_l3_device wan)"
+        [ -n "$DEV" ] || DEV="$(route_default_dev -4)"
+    fi
+fi
+
+if [ -n "$DEV" ] && [ -d "/sys/class/net/${DEV}" ]; then
+    exec "$BIN" -D "$DEV" "$@"
+fi
+
+exec "$BIN" "$@"
+NT_WRAPPER_EOF
+chmod 0755 "${TMP_DIR}/nt"
+mv -f "${TMP_DIR}/nt" "$SHORT_BIN_PATH"
+log "Installed smart wrapper ${SHORT_BIN_PATH} (auto TUN bypass)."
 
 # Initialize /etc/nexttrace.conf on first run (or update API_URL/API_KEY if explicitly passed via env).
 INIT_API_URL="${API_URL:-}"
@@ -259,7 +390,7 @@ elif [ -n "$INIT_API_URL" ] || [ -n "$INIT_API_KEY" ]; then
 fi
 
 # Install or refresh /usr/bin/nt-update.
-if [ "$0" != "$UPDATER_PATH" ] || [ ! -x "$UPDATER_PATH" ]; then
+if [ "$0" != "$UPDATER_PATH" ] || [ "$FORCE_UPDATE" -eq 1 ] || [ ! -x "$UPDATER_PATH" ]; then
     UPDATER_TMP="${TMP_DIR}/nt-update"
     if [ -n "$TOKEN" ]; then
         if curl -fsSL \

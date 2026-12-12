@@ -41,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/ChingningLam/ntrace-custom/main/scr
 
 脚本会自动完成：
 - 下载 `flavor_tiny + UPX` 压缩版 `aarch64` 静态二进制（约 3.5 MB）并校验 SHA256；
-- 创建 `/usr/bin/nt` 简写命令与 `/usr/bin/nt-update` 更新命令；
+- 创建智能 `/usr/bin/nt` 入口（自动识别 ImmortalWrt 物理 WAN 口并绕过代理 TUN）与 `/usr/bin/nt-update` 更新命令；
 - 写入仅 root 可读（`chmod 600`）的 `/etc/nexttrace.conf`；
 - 自动加入 `/etc/sysupgrade.conf`，保留配置刷机不丢。
 
@@ -50,8 +50,11 @@ curl -fsSL https://raw.githubusercontent.com/ChingningLam/ntrace-custom/main/scr
 ### 2. 日常使用与更新
 
 ```sh
-# 简写命令（自动适配 Mac / iPad / 手机竖屏终端宽度）
+# 简写命令（自动绕过代理 TUN，自动适配 Mac / iPad / 手机竖屏宽度）
 nt 1.1.1.1
+
+# 如需手动指定出口网卡或禁用自动绕过，可在 /etc/nexttrace.conf 中添加：
+# DEV=pppoe-wan   或   DEV=none
 
 # 随时临时切换其他数据源
 nt -d ipinfo 1.1.1.1
