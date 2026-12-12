@@ -53,7 +53,7 @@ func TestRenderCompactRealtimeHopLine_NarrowPhone(t *testing.T) {
 			{
 				{
 					Success:  true,
-					Address:  net.ParseIP("203.0.113.10"),
+					Address:  &net.IPAddr{IP: net.ParseIP("203.0.113.10")},
 					Hostname: "edge-router.example.net",
 					Geo: &ipgeo.IPGeoData{
 						Asnumber: "9808",
@@ -108,7 +108,7 @@ func TestRenderWideRealtimeHopLine_NoEmptyFieldDoubleSpaces(t *testing.T) {
 			{
 				{
 					Success: true,
-					Address: net.ParseIP("1.1.1.1"),
+					Address: &net.IPAddr{IP: net.ParseIP("1.1.1.1")},
 					Geo: &ipgeo.IPGeoData{
 						Asnumber: "13335",
 						Whois:    "cloudflare.com",
