@@ -1,0 +1,140 @@
+name: Sync Upstream & Build Release
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    # Daily check at 03:17 UTC (11:17 CST)
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream NTrace-core tag (leave empty for latest release)"
+        required: false
+        default: ""
+      force:
+        description: "Rebuild and replace release even if tag already exists"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-and-release
+  cancel-in-progress: false
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_REPO: nxtrace/NTrace-core
+      BINARY_NAME: nexttrace_linux_arm64
+
+    steps:
+      - name: Checkout overlay repository
+        uses: actions/checkout@v4
+
+      - name: Resolve target upstream release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')"
+          fi
+
+          if [ -z "${TAG}" ] || [ "${TAG}" = "null" ]; then
+            echo "Failed to resolve upstream release tag." >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+          if [ "${INPUT_FORCE}" = "true" ]; then
+            echo "should_build=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists in ${GITHUB_REPOSITORY}. Nothing to do."
+            echo "should_build=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "New upstream release detected: ${TAG}"
+            echo "should_build=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Clone upstream NTrace-core
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          git clone --depth 1 --branch "${{ steps.resolve.outputs.tag }}" \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream
+
+      - name: Apply custom overlay
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          python3 scripts/apply_patch.py upstream
+
+      - name: Setup Go matching upstream go.mod
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: upstream/go.mod
+          cache-dependency-path: upstream/go.sum
+
+      - name: Run unit tests
+        if: steps.resolve.outputs.should_build == 'true'
+        working-directory: upstream
+        run: |
+          go test -v ./ipgeo -run "TestParseCustom|TestQueryCustom|TestCustomAPI"
+          go test ./ipgeo/... ./printer/...
+
+      - name: Build static linux/arm64 binary for ImmortalWrt
+        if: steps.resolve.outputs.should_build == 'true'
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist
+
+          TAG="${{ steps.resolve.outputs.tag }}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          COMMIT_ID="$(git rev-parse --short HEAD)"
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+            -trimpath \
+            -ldflags "-s -w \
+              -X 'github.com/nxtrace/NTrace-core/config.Version=${TAG}' \
+              -X 'github.com/nxtrace/NTrace-core/config.BuildDate=${BUILD_DATE}' \
+              -X 'github.com/nxtrace/NTrace-core/config.CommitID=${COMMIT_ID}'" \
+            -o "../dist/${BINARY_NAME}" .
+
+          cd ../dist
+          sha256sum "${BINARY_NAME}" > SHA256SUMS
+          ls -lh
+
+      - name: Publish GitHub Release
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          if [ "${INPUT_FORCE}" = "true" ] && gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "dist/${BINARY_NAME}" dist/SHA256SUMS --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${TAG}" \
+              "dist/${BINARY_NAME}" dist/SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${TAG}" \
+              --notes "Automated linux/arm64 custom build based on upstream \`${UPSTREAM_REPO}@${TAG}\`."
+          fi
