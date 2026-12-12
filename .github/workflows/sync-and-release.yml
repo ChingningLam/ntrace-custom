@@ -59,7 +59,7 @@ jobs:
 
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
-          if [ "${INPUT_FORCE}" = "true" ]; then
+          if [ "${INPUT_FORCE}" = "true" ] || [ "${GITHUB_EVENT_NAME}" = "push" ]; then
             echo "should_build=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -94,10 +94,16 @@ jobs:
         if: steps.resolve.outputs.should_build == 'true'
         working-directory: upstream
         run: |
-          go test -v ./ipgeo -run "TestParseCustom|TestQueryCustom|TestCustomAPI"
-          go test ./ipgeo/... ./printer/...
+          go test -tags flavor_tiny -v ./ipgeo -run "TestParseCustom|TestQueryCustom|TestCustomAPI"
+          go test -tags flavor_tiny ./ipgeo/... ./printer/...
 
-      - name: Build static linux/arm64 binary for ImmortalWrt
+      - name: Install UPX
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq upx-ucl
+
+      - name: Build compact static linux/arm64 binary for ImmortalWrt
         if: steps.resolve.outputs.should_build == 'true'
         working-directory: upstream
         run: |
@@ -109,6 +115,7 @@ jobs:
           COMMIT_ID="$(git rev-parse --short HEAD)"
 
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+            -tags flavor_tiny \
             -trimpath \
             -ldflags "-s -w \
               -X 'github.com/nxtrace/NTrace-core/config.Version=${TAG}' \
@@ -116,8 +123,15 @@ jobs:
               -X 'github.com/nxtrace/NTrace-core/config.CommitID=${COMMIT_ID}'" \
             -o "../dist/${BINARY_NAME}" .
 
+          echo "Size before UPX:"
+          ls -lh "../dist/${BINARY_NAME}"
+
+          upx --best --lzma "../dist/${BINARY_NAME}"
+          upx -t "../dist/${BINARY_NAME}"
+
           cd ../dist
           sha256sum "${BINARY_NAME}" > SHA256SUMS
+          echo "Size after UPX:"
           ls -lh
 
       - name: Publish GitHub Release
@@ -125,16 +139,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.resolve.outputs.tag }}
-          INPUT_FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
 
-          if [ "${INPUT_FORCE}" = "true" ] && gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "dist/${BINARY_NAME}" dist/SHA256SUMS --clobber --repo "${GITHUB_REPOSITORY}"
           else
             gh release create "${TAG}" \
               "dist/${BINARY_NAME}" dist/SHA256SUMS \
               --repo "${GITHUB_REPOSITORY}" \
               --title "${TAG}" \
-              --notes "Automated linux/arm64 custom build based on upstream \`${UPSTREAM_REPO}@${TAG}\`."
+              --notes "Automated compact (flavor_tiny + UPX) linux/arm64 custom build based on upstream \`${UPSTREAM_REPO}@${TAG}\`."
           fi
