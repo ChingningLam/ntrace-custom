@@ -30,55 +30,34 @@
 
 ## 快速上手
 
-### 1. 首次触发构建
+### 1. ImmortalWrt 一键安装
 
-推送完成后，进入仓库 **Actions -> Sync Upstream & Build Release -> Run workflow** 手动触发首次构建（约 1 分钟即可生成最新 `linux/arm64` Release）。
-
----
-
-### 2. 创建最小权限的只读 Token
-
-GitHub：`Settings` -> `Developer settings` -> `Personal access tokens` -> `Fine-grained tokens` -> `Generate new token`：
-- **Repository access**：`Only select repositories` -> 仅勾选 `ntrace-custom`
-- **Permissions**：仅把 `Contents` 设为 **Read-only**
-
----
-
-### 3. ImmortalWrt 首次安装
-
-SSH 登录 ImmortalWrt（确保已安装 `curl`，未安装可执行 `opkg update && opkg install curl`），运行：
+SSH 登录 ImmortalWrt（确保已安装 `curl`，未安装可执行 `opkg update && opkg install curl`），填入你自己的 `API_URL` 和 `API_KEY` 直接运行：
 
 ```sh
-curl -fsSL \
-  -H "Authorization: Bearer 你的只读Token" \
-  -H "Accept: application/vnd.github.raw" \
-  "https://api.github.com/repos/ChingningLam/ntrace-custom/contents/scripts/install.sh" \
-  | GITHUB_REPO="ChingningLam/ntrace-custom" GITHUB_TOKEN="你的只读Token" sh
+curl -fsSL https://raw.githubusercontent.com/ChingningLam/ntrace-custom/main/scripts/install.sh \
+  | API_URL="https://你的接口地址" API_KEY="你的密钥" sh
 ```
 
-然后编辑路由器本地配置文件 `/etc/nexttrace.conf`（权限已自动设为 `600`），填入你自己的 `API_URL` 和 `API_KEY`：
-
-```ini
-API_URL=https://你的接口地址
-API_KEY=你的密钥
-
-GITHUB_REPO=ChingningLam/ntrace-custom
-GITHUB_TOKEN=你的只读Token
-```
+脚本会自动完成：
+- 下载 `flavor_tiny + UPX` 压缩版 `aarch64` 静态二进制（约 3.5 MB）并校验 SHA256；
+- 创建 `/usr/bin/nt` 简写命令与 `/usr/bin/nt-update` 更新命令；
+- 写入仅 root 可读（`chmod 600`）的 `/etc/nexttrace.conf`；
+- 自动加入 `/etc/sysupgrade.conf`，保留配置刷机不丢。
 
 ---
 
-### 4. 日常使用与更新
+### 2. 日常使用与更新
 
 ```sh
-# 简写命令（安装时自动创建 /usr/bin/nt -> /usr/bin/nexttrace 软链接）
+# 简写命令（自动适配 Mac / iPad / 手机竖屏终端宽度）
 nt 1.1.1.1
 
-# 完整命令同样可用，且支持随时临时切换其他数据源
+# 随时临时切换其他数据源
 nt -d ipinfo 1.1.1.1
 nt -d disable-geoip 1.1.1.1
 
-# 一键检查并更新到上游最新版（保留 /etc/nexttrace.conf）
+# 一键检查并更新到上游最新版（不会覆盖 /etc/nexttrace.conf）
 nt-update
 ```
 

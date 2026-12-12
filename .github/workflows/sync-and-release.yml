@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - main
+    paths:
+      - "overlay/**"
+      - "scripts/apply_patch.py"
+      - ".github/workflows/sync-and-release.yml"
   schedule:
     # Daily check at 03:17 UTC (11:17 CST)
     - cron: "17 3 * * *"
