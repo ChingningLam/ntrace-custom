@@ -233,3 +233,89 @@ func TestCustomAPISourceRegistration(t *testing.T) {
 		t.Fatal("expected non-nil Source for CustomAPIProvider")
 	}
 }
+
+func TestHybridArbitration_BackboneAndDestination(t *testing.T) {
+	clearAltGeoCache()
+	t.Cleanup(clearAltGeoCache)
+
+	// Case 1: China Mobile backbone IP where custom API returns Beijing HQ centroid
+	// while official NextTrace API returns calibrated Guangdong Guangzhou.
+	customBackbone := &IPGeoData{
+		IP:       "221.183.0.1",
+		Asnumber: "9808",
+		Country:  "中国",
+		Prov:     "北京",
+		City:     "",
+		Owner:    "移动",
+		Isp:      "China Mobile Backbone",
+		Whois:    "CMNET",
+		Lat:      39.939,
+		Lng:      116.397,
+	}
+	officialBackbone := normalizeOfficialGeo("221.183.0.1", &IPGeoData{
+		Asnumber: "9808",
+		Country:  "中国",
+		Prov:     "广东省",
+		City:     "广州市",
+		Whois:    "CMNET",
+		Owner:    "移动",
+		Lat:      23.129,
+		Lng:      113.264,
+	}, "cn")
+
+	merged := mergeHybridGeoData("221.183.0.1", customBackbone, officialBackbone, &customAPIGeoRecord{}, "cn")
+	if merged.Prov != "广东" || merged.City != "广州" {
+		t.Fatalf("expected official calibrated Guangzhou for backbone hop, got: %+v", merged)
+	}
+	if merged.Owner != "移动" || merged.Asnumber != "9808" {
+		t.Fatalf("expected preserved carrier/ASN, got: %+v", merged)
+	}
+
+	// Case 2: Non-backbone destination VPS IP should keep custom API as primary and store official as alt.
+	customVPS := &IPGeoData{
+		IP:       "198.51.100.55",
+		Asnumber: "209847",
+		Country:  "法国",
+		City:     "巴黎",
+		Owner:    "WorkTitans",
+		Whois:    "the.hosting",
+		Lat:      48.856,
+		Lng:      2.352,
+	}
+	officialVPS := normalizeOfficialGeo("198.51.100.55", &IPGeoData{
+		Asnumber: "209847",
+		Country:  "荷兰",
+		City:     "阿姆斯特丹",
+		Lat:      52.367,
+		Lng:      4.904,
+	}, "cn")
+
+	mergedVPS := mergeHybridGeoData("198.51.100.55", customVPS, officialVPS, &customAPIGeoRecord{}, "cn")
+	if mergedVPS.Country != "法国" || mergedVPS.City != "巴黎" {
+		t.Fatalf("expected custom API to stay primary for non-backbone IP, got: %+v", mergedVPS)
+	}
+	alt, ok := LookupAltGeo("198.51.100.55")
+	if !ok || alt.Country != "荷兰" {
+		t.Fatalf("expected official candidate cached as alt geo, got ok=%v alt=%+v", ok, alt)
+	}
+}
+
+func TestCustomHybridConfigToggle(t *testing.T) {
+	dir := t.TempDir()
+	confPath := filepath.Join(dir, "nexttrace.conf")
+	if err := os.WriteFile(confPath, []byte("API_URL=https://geo.example.test/api\nHYBRID=0\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	t.Setenv("NEXTTRACE_CONFIG", confPath)
+	t.Setenv("NEXTTRACE_HYBRID", "")
+	resetCustomAPIConfigCache()
+	t.Cleanup(resetCustomAPIConfigCache)
+
+	if CustomHybridEnabled() {
+		t.Fatal("expected CustomHybridEnabled() == false when HYBRID=0")
+	}
+	if NeedsNextTraceAPIRuntime(CustomAPIProvider) {
+		t.Fatal("expected NeedsNextTraceAPIRuntime(custom) == false when HYBRID=0")
+	}
+}

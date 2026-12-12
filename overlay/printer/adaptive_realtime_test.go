@@ -5,6 +5,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fatih/color"
 
@@ -133,5 +134,53 @@ func TestRenderWideRealtimeHopLine_NoEmptyFieldDoubleSpaces(t *testing.T) {
 	}
 	if strings.Contains(out, "美国  ") {
 		t.Fatalf("wide output should not contain redundant spaces for empty prov/city/district: %q", out)
+	}
+}
+
+func TestApplyRTTGeoCalibration_SwapsImpossibleJump(t *testing.T) {
+	ipgeo.StoreAltGeo("198.51.100.88", &ipgeo.IPGeoData{
+		Country: "中国",
+		Prov:    "广东",
+		City:    "广州",
+		Lat:     23.129,
+		Lng:     113.264,
+	})
+
+	res := &trace.Result{
+		Hops: [][]trace.Hop{
+			{
+				{
+					Success: true,
+					RTT:     10 * time.Millisecond,
+					Address: &net.IPAddr{IP: net.ParseIP("198.51.100.1")},
+					Geo: &ipgeo.IPGeoData{
+						Country: "中国",
+						Prov:    "广东",
+						City:    "广州",
+						Lat:     23.129,
+						Lng:     113.264,
+					},
+				},
+			},
+			{
+				{
+					Success: true,
+					RTT:     16 * time.Millisecond, // 6ms delta => physically impossible to reach Beijing (~1890 km)
+					Address: &net.IPAddr{IP: net.ParseIP("198.51.100.88")},
+					Geo: &ipgeo.IPGeoData{
+						Country: "中国",
+						Prov:    "北京",
+						City:    "",
+						Lat:     39.939,
+						Lng:     116.397,
+					},
+				},
+			},
+		},
+	}
+
+	applyRTTGeoCalibration(res, 1, &res.Hops[1][0], "198.51.100.88")
+	if res.Hops[1][0].Geo.Prov != "广东" || res.Hops[1][0].Geo.City != "广州" {
+		t.Fatalf("expected RTT calibration to swap impossible Beijing jump to Guangzhou, got: %+v", res.Hops[1][0].Geo)
 	}
 }

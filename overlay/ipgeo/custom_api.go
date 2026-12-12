@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,41 +25,388 @@ const (
 	// SourceNamespaceCustomAPI identifies the custom GeoIP provider in cache keys.
 	SourceNamespaceCustomAPI = "custom"
 
-	defaultCustomConfigPath = "/etc/nexttrace.conf"
-	customAPIMaxBodyBytes   = 1 << 20
+	defaultCustomConfigPath   = "/etc/nexttrace.conf"
+	customAPIMaxBodyBytes     = 1 << 20
+	hybridOfficialGraceWindow = 1200 * time.Millisecond
+	maxAltGeoCacheEntries     = 512
 )
 
 type customAPIConfig struct {
-	URL string
-	Key string
+	URL    string
+	Key    string
+	Hybrid bool
 }
 
 var (
 	customConfigMu     sync.Mutex
 	customConfigLoaded bool
 	customConfigCache  customAPIConfig
+
+	// Swappable in unit tests to verify dual-source arbitration without network.
+	officialGeoSourceFn = func(ip string, timeout time.Duration, lang string, maptrace bool) (*IPGeoData, error) {
+		return NextTraceAPISource()(ip, timeout, lang, maptrace)
+	}
+
+	altGeoMu    sync.RWMutex
+	altGeoCache = make(map[string]*IPGeoData)
 )
 
-// CustomAPI queries the user-configured GeoIP HTTP endpoint and maps the response
-// to NextTrace's IPGeoData structure.
-func CustomAPI(ip string, timeout time.Duration, lang string, _ bool) (*IPGeoData, error) {
+// IsCustomAPIProvider reports whether provider selects the custom GeoIP provider.
+func IsCustomAPIProvider(provider string) bool {
+	switch strings.ToUpper(strings.TrimSpace(provider)) {
+	case "CUSTOM", "CUSTOM-API":
+		return true
+	default:
+		return false
+	}
+}
+
+// CustomHybridEnabled reports whether dual-source calibration with NextTrace-API is enabled.
+func CustomHybridEnabled() bool {
 	cfg, err := loadCustomAPIConfig()
 	if err != nil {
+		// Default to true unless explicitly disabled in env.
+		return parseBoolDefault(os.Getenv("NEXTTRACE_HYBRID"), true)
+	}
+	return cfg.Hybrid
+}
+
+// NeedsNextTraceAPIRuntime reports whether NextTrace's official API runtime should be prepared.
+func NeedsNextTraceAPIRuntime(provider string) bool {
+	if IsNextTraceAPIProvider(provider) {
+		return true
+	}
+	return IsCustomAPIProvider(provider) && CustomHybridEnabled()
+}
+
+// LookupAltGeo returns the runner-up GeoIP candidate when custom and official sources disagreed.
+func LookupAltGeo(ip string) (*IPGeoData, bool) {
+	altGeoMu.RLock()
+	defer altGeoMu.RUnlock()
+	g, ok := altGeoCache[strings.TrimSpace(ip)]
+	if !ok || g == nil {
+		return nil, false
+	}
+	cp := *g
+	return &cp, true
+}
+
+// StoreAltGeo records an alternative GeoIP candidate for RTT cross-checking.
+func StoreAltGeo(ip string, g *IPGeoData) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" || g == nil {
+		return
+	}
+	cp := *g
+	altGeoMu.Lock()
+	defer altGeoMu.Unlock()
+	if len(altGeoCache) >= maxAltGeoCacheEntries {
+		altGeoCache = make(map[string]*IPGeoData)
+	}
+	altGeoCache[ip] = &cp
+}
+
+func clearAltGeoCache() {
+	altGeoMu.Lock()
+	defer altGeoMu.Unlock()
+	altGeoCache = make(map[string]*IPGeoData)
+}
+
+// CustomAPI queries the user-configured GeoIP HTTP endpoint and, when hybrid mode is
+// enabled (default), cross-checks with NextTrace's calibrated router database in parallel.
+func CustomAPI(ip string, timeout time.Duration, lang string, maptrace bool) (*IPGeoData, error) {
+	cfg, err := loadCustomAPIConfig()
+	if err != nil {
+		// If custom API is not configured yet and hybrid is enabled, fall back to official API.
+		if parseBoolDefault(os.Getenv("NEXTTRACE_HYBRID"), true) && officialGeoSourceFn != nil {
+			if off, offErr := officialGeoSourceFn(ip, timeout, lang, maptrace); offErr == nil && isUsableGeo(off) {
+				return normalizeOfficialGeo(ip, off, lang), nil
+			}
+		}
 		return nil, err
 	}
-	return queryCustomAPI(cfg, ip, timeout, lang)
+	if !cfg.Hybrid || officialGeoSourceFn == nil {
+		geo, _, qErr := queryCustomAPIWithRaw(cfg, ip, timeout, lang)
+		return geo, qErr
+	}
+	return queryCustomHybrid(cfg, ip, timeout, lang, maptrace)
+}
+
+type customQueryResult struct {
+	geo *IPGeoData
+	raw *customAPIGeoRecord
+	err error
+}
+
+type officialQueryResult struct {
+	geo *IPGeoData
+	err error
+}
+
+func queryCustomHybrid(cfg customAPIConfig, ip string, timeout time.Duration, lang string, maptrace bool) (*IPGeoData, error) {
+	customCh := make(chan customQueryResult, 1)
+	officialCh := make(chan officialQueryResult, 1)
+
+	go func() {
+		geo, raw, err := queryCustomAPIWithRaw(cfg, ip, timeout, lang)
+		customCh <- customQueryResult{geo: geo, raw: raw, err: err}
+	}()
+
+	go func() {
+		offTimeout := timeout
+		if offTimeout <= 0 || offTimeout > 2500*time.Millisecond {
+			offTimeout = 2500 * time.Millisecond
+		}
+		geo, err := officialGeoSourceFn(ip, offTimeout, lang, maptrace)
+		officialCh <- officialQueryResult{geo: geo, err: err}
+	}()
+
+	cRes := <-customCh
+
+	var oRes officialQueryResult
+	grace := hybridOfficialGraceWindow
+	if timeout > 0 && timeout < grace {
+		grace = timeout
+	}
+	timer := time.NewTimer(grace)
+	select {
+	case oRes = <-officialCh:
+		timer.Stop()
+	case <-timer.C:
+		oRes = officialQueryResult{err: errors.New("official calibration timeout")}
+	}
+
+	var officialNorm *IPGeoData
+	if oRes.err == nil && isUsableGeo(oRes.geo) {
+		officialNorm = normalizeOfficialGeo(ip, oRes.geo, lang)
+	}
+
+	if cRes.err != nil || cRes.geo == nil {
+		if officialNorm != nil {
+			return officialNorm, nil
+		}
+		return nil, cRes.err
+	}
+	if officialNorm == nil {
+		return cRes.geo, nil
+	}
+
+	return mergeHybridGeoData(ip, cRes.geo, officialNorm, cRes.raw, lang), nil
+}
+
+func mergeHybridGeoData(ip string, customGeo, officialGeo *IPGeoData, rawCustom *customAPIGeoRecord, _ string) *IPGeoData {
+	if customGeo == nil {
+		return officialGeo
+	}
+	if officialGeo == nil {
+		return customGeo
+	}
+
+	useOfficial := preferOfficialLocation(ip, customGeo, officialGeo, rawCustom)
+	merged := *customGeo
+
+	if useOfficial {
+		merged.Country = officialGeo.Country
+		merged.CountryEn = firstNonEmpty(officialGeo.CountryEn, customGeo.CountryEn)
+		merged.Prov = officialGeo.Prov
+		merged.ProvEn = firstNonEmpty(officialGeo.ProvEn, customGeo.ProvEn)
+		merged.City = officialGeo.City
+		merged.CityEn = firstNonEmpty(officialGeo.CityEn, customGeo.CityEn)
+		merged.District = officialGeo.District
+		if hasValidCoords(officialGeo) {
+			merged.Lat = officialGeo.Lat
+			merged.Lng = officialGeo.Lng
+		}
+		if officialGeo.Asnumber != "" && merged.Asnumber == "" {
+			merged.Asnumber = officialGeo.Asnumber
+		}
+		if officialGeo.Whois != "" {
+			merged.Whois = officialGeo.Whois
+		}
+		if merged.Owner == "" {
+			merged.Owner = officialGeo.Owner
+		}
+		if hasDifferentLocation(customGeo, officialGeo) && hasValidCoords(customGeo) {
+			StoreAltGeo(ip, customGeo)
+		}
+		return &merged
+	}
+
+	// Keep custom API as primary for non-backbone/destination IPs, filling missing fields from official.
+	if merged.Asnumber == "" {
+		merged.Asnumber = officialGeo.Asnumber
+	}
+	if merged.Country == "" {
+		merged.Country = officialGeo.Country
+		merged.CountryEn = officialGeo.CountryEn
+	}
+	if merged.Whois == "" {
+		merged.Whois = officialGeo.Whois
+	}
+	if merged.Owner == "" {
+		merged.Owner = officialGeo.Owner
+	}
+	if !hasValidCoords(&merged) && hasValidCoords(officialGeo) {
+		merged.Lat = officialGeo.Lat
+		merged.Lng = officialGeo.Lng
+	}
+	if hasDifferentLocation(customGeo, officialGeo) && hasValidCoords(officialGeo) {
+		StoreAltGeo(ip, officialGeo)
+	}
+	return &merged
+}
+
+func preferOfficialLocation(ip string, customGeo, officialGeo *IPGeoData, rawCustom *customAPIGeoRecord) bool {
+	if !isUsableGeo(officialGeo) {
+		return false
+	}
+	// 1. Official NextTrace explicitly marks this hop as a calibrated router/backbone/IXP node.
+	if len(officialGeo.Router) > 0 || officialGeo.Prov == "骨干网" {
+		return true
+	}
+	if strings.Contains(officialGeo.District, "IXP") ||
+		strings.Contains(officialGeo.District, "Peer") ||
+		strings.Contains(officialGeo.District, "PoP") {
+		return true
+	}
+	// 2. Known domestic or Tier-1 international backbone ASN / router IP prefix / Backbone ISP.
+	if isBackboneHop(ip, customGeo.Asnumber, officialGeo.Asnumber, customGeo.Isp) {
+		return true
+	}
+	// 3. Generic HQ centroid fallback (e.g. Beijing default coordinates 39.939, 116.397) when official disagrees.
+	if isChinaHQCentroid(customGeo) && hasDifferentLocation(customGeo, officialGeo) {
+		return true
+	}
+	// 4. Anycast hops where official gives Anycast or regional PoP.
+	if rawCustom != nil && rawCustom.IsAnycast && (strings.EqualFold(officialGeo.Country, "Anycast") || officialGeo.City != "") {
+		return true
+	}
+	return false
+}
+
+func isBackboneHop(ip, customASN, officialASN, isp string) bool {
+	trimmedIP := strings.TrimSpace(ip)
+	for _, prefix := range []string{
+		"221.183.", "111.24.", "223.120.",
+		"202.97.", "59.43.",
+		"219.158.", "218.105.", "203.160.",
+	} {
+		if strings.HasPrefix(trimmedIP, prefix) {
+			return true
+		}
+	}
+	if strings.Contains(strings.ToLower(isp), "backbone") {
+		return true
+	}
+	for _, asn := range []string{customASN, officialASN} {
+		switch asn {
+		case "9808", "58807", "58453",
+			"4134", "4809", "23764",
+			"4837", "9929", "10099",
+			"4538", "7497",
+			"174", "1299", "2914", "3257", "3356", "3491",
+			"6453", "6762", "6939", "701", "7018", "7922", "9002":
+			return true
+		}
+	}
+	return false
+}
+
+func isChinaHQCentroid(g *IPGeoData) bool {
+	if g == nil || g.Country != "中国" || g.Prov != "北京" {
+		return false
+	}
+	// Common default Beijing centroid coordinates returned by general IP DBs for ISP HQ blocks.
+	if math.Abs(g.Lat-39.939) < 0.05 && math.Abs(g.Lng-116.397) < 0.05 {
+		return true
+	}
+	if math.Abs(g.Lat-39.904) < 0.05 && math.Abs(g.Lng-116.407) < 0.05 {
+		return true
+	}
+	return false
+}
+
+func isUsableGeo(g *IPGeoData) bool {
+	if g == nil {
+		return false
+	}
+	c := strings.TrimSpace(g.Country)
+	if c == "" || c == "未知" || strings.EqualFold(c, "Unknown") || c == "网络故障" || strings.EqualFold(c, "Network Error") {
+		return false
+	}
+	return true
+}
+
+func hasValidCoords(g *IPGeoData) bool {
+	if g == nil {
+		return false
+	}
+	return !(math.Abs(g.Lat) < 1e-6 && math.Abs(g.Lng) < 1e-6)
+}
+
+func hasDifferentLocation(a, b *IPGeoData) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Country != b.Country || a.Prov != b.Prov || a.City != b.City
+}
+
+func normalizeOfficialGeo(ip string, raw *IPGeoData, _ string) *IPGeoData {
+	cp := *raw
+	if strings.TrimSpace(cp.IP) == "" {
+		cp.IP = ip
+	}
+	cp.Asnumber = normalizeASN(cp.Asnumber)
+	cp.Country = firstNonEmpty(cp.Country, cp.CountryEn)
+	cp.CountryEn = firstNonEmpty(cp.CountryEn, cp.Country)
+	cp.Prov = normalizeRegionName(cp.Prov)
+	cp.City = normalizeCityName(cp.City)
+	if cp.Prov != "" && cp.Prov == cp.Country {
+		cp.Prov = ""
+	}
+	if cp.City != "" && (cp.City == cp.Prov || cp.City == cp.Country) {
+		cp.City = ""
+	}
+	if cp.Country != "中国" && cp.City != "" {
+		cp.Prov = ""
+	}
+	// Keep special router tags like IXP/Peer/PoP, drop noisy regular counties.
+	if !strings.Contains(cp.District, "IXP") && !strings.Contains(cp.District, "Peer") && !strings.Contains(cp.District, "PoP") {
+		cp.District = ""
+	}
+	cp.Owner = truncateOwner(cleanOwnerName(firstNonEmpty(cp.Owner, cp.Isp, cp.Domain)))
+	if cp.Whois != "" {
+		cp.Whois = clampWhoisTag(cp.Whois)
+	} else {
+		cp.Whois = formatWhoisTag(cp.IP, cp.Asnumber, cp.Domain)
+	}
+	cp.Source = SourceNamespaceCustomAPI
+	return &cp
+}
+
+func clampWhoisTag(w string) string {
+	w = strings.TrimSpace(w)
+	if len(w) <= 14 {
+		return w
+	}
+	return w[:14]
 }
 
 func queryCustomAPI(cfg customAPIConfig, ip string, timeout time.Duration, lang string) (*IPGeoData, error) {
+	geo, _, err := queryCustomAPIWithRaw(cfg, ip, timeout, lang)
+	return geo, err
+}
+
+func queryCustomAPIWithRaw(cfg customAPIConfig, ip string, timeout time.Duration, lang string) (*IPGeoData, *customAPIGeoRecord, error) {
 	reqURL, err := buildCustomAPIRequestURL(cfg.URL, cfg.Key, ip)
 	if err != nil {
-		return nil, fmt.Errorf("custom geo api: invalid API_URL: %s", redactCustomSecrets(err.Error(), cfg))
+		return nil, nil, fmt.Errorf("custom geo api: invalid API_URL: %s", redactCustomSecrets(err.Error(), cfg))
 	}
 
 	client := util.NewSharedGeoHTTPClient(timeout)
 	req, cancel, err := newGeoRequest(http.MethodGet, reqURL, timeout)
 	if err != nil {
-		return nil, fmt.Errorf("custom geo api: failed to create request: %s", redactCustomSecrets(err.Error(), cfg))
+		return nil, nil, fmt.Errorf("custom geo api: failed to create request: %s", redactCustomSecrets(err.Error(), cfg))
 	}
 	defer cancel()
 	req.Header.Set("Accept", "application/json")
@@ -66,19 +414,19 @@ func queryCustomAPI(cfg customAPIConfig, ip string, timeout time.Duration, lang 
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("custom geo api: request failed: %s", redactCustomSecrets(err.Error(), cfg))
+		return nil, nil, fmt.Errorf("custom geo api: request failed: %s", redactCustomSecrets(err.Error(), cfg))
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, customAPIMaxBodyBytes))
 	if err != nil {
-		return nil, fmt.Errorf("custom geo api: failed to read response: %s", redactCustomSecrets(err.Error(), cfg))
+		return nil, nil, fmt.Errorf("custom geo api: failed to read response: %s", redactCustomSecrets(err.Error(), cfg))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("custom geo api: unexpected HTTP status %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("custom geo api: unexpected HTTP status %d", resp.StatusCode)
 	}
 
-	return parseCustomAPIResponse(ip, body, lang)
+	return parseCustomAPIResponseWithRaw(ip, body, lang)
 }
 
 func buildCustomAPIRequestURL(baseURL, apiKey, ip string) (string, error) {
@@ -132,7 +480,7 @@ func resetCustomAPIConfigCache() {
 }
 
 func readCustomAPIConfig() (customAPIConfig, error) {
-	var cfg customAPIConfig
+	cfg := customAPIConfig{Hybrid: true}
 
 	if path := resolveCustomConfigPath(); path != "" {
 		fileCfg, err := parseCustomConfigFile(path)
@@ -147,6 +495,9 @@ func readCustomAPIConfig() (customAPIConfig, error) {
 	}
 	if envKey := strings.TrimSpace(os.Getenv("NEXTTRACE_API_KEY")); envKey != "" {
 		cfg.Key = envKey
+	}
+	if envHybrid := strings.TrimSpace(os.Getenv("NEXTTRACE_HYBRID")); envHybrid != "" {
+		cfg.Hybrid = parseBoolDefault(envHybrid, cfg.Hybrid)
 	}
 
 	if cfg.URL == "" {
@@ -178,7 +529,7 @@ func parseCustomConfigFile(path string) (customAPIConfig, error) {
 	}
 	defer f.Close()
 
-	var cfg customAPIConfig
+	cfg := customAPIConfig{Hybrid: true}
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -197,12 +548,25 @@ func parseCustomConfigFile(path string) (customAPIConfig, error) {
 			cfg.URL = val
 		case "API_KEY":
 			cfg.Key = val
+		case "HYBRID":
+			cfg.Hybrid = parseBoolDefault(val, true)
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return customAPIConfig{}, fmt.Errorf("custom geo api: failed to read config %s: %w", path, err)
 	}
 	return cfg, nil
+}
+
+func parseBoolDefault(raw string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false", "no", "off":
+		return false
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return def
+	}
 }
 
 func trimConfigQuotes(s string) string {
@@ -254,12 +618,17 @@ type customAPIGeoRecord struct {
 }
 
 func parseCustomAPIResponse(ip string, body []byte, lang string) (*IPGeoData, error) {
+	geo, _, err := parseCustomAPIResponseWithRaw(ip, body, lang)
+	return geo, err
+}
+
+func parseCustomAPIResponseWithRaw(ip string, body []byte, lang string) (*IPGeoData, *customAPIGeoRecord, error) {
 	var parsed customAPIResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("custom geo api: invalid json response: %w", err)
+		return nil, nil, fmt.Errorf("custom geo api: invalid json response: %w", err)
 	}
 	if parsed.Geo == nil {
-		return nil, errors.New("custom geo api: missing geo object in response")
+		return nil, nil, errors.New("custom geo api: missing geo object in response")
 	}
 
 	g := parsed.Geo
@@ -319,7 +688,7 @@ func parseCustomAPIResponse(ip string, body []byte, lang string) (*IPGeoData, er
 		Lat:    parseFlexibleFloat(g.Latitude),
 		Lng:    parseFlexibleFloat(g.Longitude),
 		Source: SourceNamespaceCustomAPI,
-	}, nil
+	}, g, nil
 }
 
 func formatWhoisTag(ip, asn, domain string) string {

@@ -2,6 +2,7 @@ package printer
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/nxtrace/NTrace-core/internal/hoprender"
+	"github.com/nxtrace/NTrace-core/ipgeo"
 	"github.com/nxtrace/NTrace-core/trace"
 )
 
@@ -54,6 +56,7 @@ func renderWideRealtimeHopLine(res *trace.Result, ttl int, group hoprender.Group
 
 	hop := &res.Hops[ttl][group.Index]
 	ensureHopGeo(hop)
+	applyRTTGeoCalibration(res, ttl, hop, group.IP)
 	applyLangSetting(hop)
 
 	isIPv6 := printRealtimeIPColumn(group.IP)
@@ -95,6 +98,7 @@ func renderCompactRealtimeHopLine(res *trace.Result, ttl int, group hoprender.Gr
 
 	hop := &res.Hops[ttl][group.Index]
 	ensureHopGeo(hop)
+	applyRTTGeoCalibration(res, ttl, hop, group.IP)
 	applyLangSetting(hop)
 
 	cols := detectTerminalWidthFn()
@@ -180,6 +184,81 @@ func renderCompactRealtimeHopLine(res *trace.Result, ttl int, group hoprender.Gr
 	printTimingSeries(group.Timings)
 	printHopMPLS(hop.MPLS)
 	fmt.Fprintln(color.Output)
+}
+
+// applyRTTGeoCalibration uses optical-fiber speed-of-light bounds (~100 km/ms RTT)
+// to resolve location disagreements between the custom API and official NextTrace API.
+func applyRTTGeoCalibration(res *trace.Result, ttl int, hop *trace.Hop, ip string) {
+	if res == nil || hop == nil || hop.Geo == nil || hop.RTT <= 0 {
+		return
+	}
+	if !hasGeoCoords(hop.Geo) {
+		return
+	}
+	alt, ok := ipgeo.LookupAltGeo(ip)
+	if !ok || !hasGeoCoords(alt) {
+		return
+	}
+
+	prevHop := findPrevLocatedHop(res, ttl)
+	if prevHop == nil || prevHop.RTT <= 0 {
+		return
+	}
+
+	deltaMs := (hop.RTT - prevHop.RTT).Seconds() * 1000.0
+	if deltaMs < 2.0 {
+		deltaMs = 2.0
+	}
+	// Optical fiber round-trip theoretical max is ~100 km/ms; add 350 km margin for jitter.
+	maxPossibleKm := deltaMs*100.0 + 350.0
+
+	distCur := haversineKm(prevHop.Geo.Lat, prevHop.Geo.Lng, hop.Geo.Lat, hop.Geo.Lng)
+	distAlt := haversineKm(prevHop.Geo.Lat, prevHop.Geo.Lng, alt.Lat, alt.Lng)
+
+	if distCur > maxPossibleKm && distAlt <= maxPossibleKm && distAlt < distCur*0.6 {
+		hop.Geo.Country = alt.Country
+		hop.Geo.CountryEn = alt.CountryEn
+		hop.Geo.Prov = alt.Prov
+		hop.Geo.ProvEn = alt.ProvEn
+		hop.Geo.City = alt.City
+		hop.Geo.CityEn = alt.CityEn
+		hop.Geo.District = alt.District
+		hop.Geo.Lat = alt.Lat
+		hop.Geo.Lng = alt.Lng
+		if alt.Whois != "" && hop.Geo.Whois == "" {
+			hop.Geo.Whois = alt.Whois
+		}
+	}
+}
+
+func findPrevLocatedHop(res *trace.Result, ttl int) *trace.Hop {
+	for i := ttl - 1; i >= 0; i-- {
+		for j := range res.Hops[i] {
+			cand := &res.Hops[i][j]
+			if cand.Success && cand.RTT > 0 && cand.Geo != nil && hasGeoCoords(cand.Geo) {
+				return cand
+			}
+		}
+	}
+	return nil
+}
+
+func hasGeoCoords(g *ipgeo.IPGeoData) bool {
+	if g == nil {
+		return false
+	}
+	return !(math.Abs(g.Lat) < 1e-6 && math.Abs(g.Lng) < 1e-6)
+}
+
+func haversineKm(lat1, lng1, lat2, lng2 float64) float64 {
+	const earthRadiusKm = 6371.0
+	dLat := (lat2 - lat1) * math.Pi / 180.0
+	dLng := (lng2 - lng1) * math.Pi / 180.0
+	rad1 := lat1 * math.Pi / 180.0
+	rad2 := lat2 * math.Pi / 180.0
+	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
+		math.Cos(rad1)*math.Cos(rad2)*math.Sin(dLng/2)*math.Sin(dLng/2)
+	return 2 * earthRadiusKm * math.Asin(math.Sqrt(a))
 }
 
 func compactNonEmpty(values ...string) []string {
