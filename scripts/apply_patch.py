@@ -76,7 +76,7 @@ def patch_cmd_go(upstream: pathlib.Path) -> None:
 
     new_content = content[: match.start(2)] + body + content[match.end(2) :]
 
-    # 4. Allow hybrid custom mode to prepare NextTrace official WebSocket asynchronously.
+    # 4. Allow hybrid custom mode to prepare NextTrace official WebSocket before probing.
     init_pattern = re.compile(
         r"(func initNextTraceAPIRuntime\(ctx context\.Context, dataOrigin, powProvider \*string, async bool\) \(\*wshandle\.WsConn, bool\) \{)(.*?)(\n\})",
         re.DOTALL,
@@ -92,14 +92,6 @@ def patch_cmd_go(upstream: pathlib.Path) -> None:
         init_body = init_body.replace(
             "if !ipgeo.IsNextTraceAPIProvider(*dataOrigin)",
             "if !ipgeo.NeedsNextTraceAPIRuntime(*dataOrigin)",
-        )
-        ws_anchor = "\tvar nextTraceAPIV3WS *wshandle.WsConn"
-        if ws_anchor not in init_body:
-            raise RuntimeError("Could not find nextTraceAPIV3WS anchor in initNextTraceAPIRuntime().")
-        init_body = init_body.replace(
-            ws_anchor,
-            "\tif ipgeo.IsCustomAPIProvider(*dataOrigin) {\n\t\tasync = true\n\t}\n" + ws_anchor,
-            1,
         )
         new_content = new_content[: init_match.start(2)] + init_body + new_content[init_match.end(2) :]
 

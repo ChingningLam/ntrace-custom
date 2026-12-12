@@ -27,7 +27,7 @@ const (
 
 	defaultCustomConfigPath   = "/etc/nexttrace.conf"
 	customAPIMaxBodyBytes     = 1 << 20
-	hybridOfficialGraceWindow = 1200 * time.Millisecond
+	hybridOfficialGraceWindow = 2500 * time.Millisecond
 	maxAltGeoCacheEntries     = 512
 )
 
