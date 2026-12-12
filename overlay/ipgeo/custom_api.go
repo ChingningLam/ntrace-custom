@@ -2,6 +2,7 @@ package ipgeo
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nxtrace/NTrace-core/util"
+	"github.com/nxtrace/NTrace-core/wshandle"
 )
 
 const (
@@ -25,10 +27,9 @@ const (
 	// SourceNamespaceCustomAPI identifies the custom GeoIP provider in cache keys.
 	SourceNamespaceCustomAPI = "custom"
 
-	defaultCustomConfigPath   = "/etc/nexttrace.conf"
-	customAPIMaxBodyBytes     = 1 << 20
-	hybridOfficialGraceWindow = 2500 * time.Millisecond
-	maxAltGeoCacheEntries     = 512
+	defaultCustomConfigPath = "/etc/nexttrace.conf"
+	customAPIMaxBodyBytes   = 1 << 20
+	maxAltGeoCacheEntries   = 512
 )
 
 type customAPIConfig struct {
@@ -42,8 +43,16 @@ var (
 	customConfigLoaded bool
 	customConfigCache  customAPIConfig
 
+	officialWSInitOnce sync.Once
+
 	// Swappable in unit tests to verify dual-source arbitration without network.
 	officialGeoSourceFn = func(ip string, timeout time.Duration, lang string, maptrace bool) (*IPGeoData, error) {
+		if !NextTraceAPIV4TokenConfigured() && wshandle.GetWsConn() == nil {
+			officialWSInitOnce.Do(func() {
+				defer func() { _ = recover() }()
+				_ = wshandle.NewWithContext(context.Background())
+			})
+		}
 		return NextTraceAPISource()(ip, timeout, lang, maptrace)
 	}
 
@@ -144,31 +153,62 @@ type officialQueryResult struct {
 }
 
 func queryCustomHybrid(cfg customAPIConfig, ip string, timeout time.Duration, lang string, maptrace bool) (*IPGeoData, error) {
-	customCh := make(chan customQueryResult, 1)
-	officialCh := make(chan officialQueryResult, 1)
+	start := time.Now()
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
 
+	customCh := make(chan customQueryResult, 1)
 	go func() {
 		geo, raw, err := queryCustomAPIWithRaw(cfg, ip, timeout, lang)
 		customCh <- customQueryResult{geo: geo, raw: raw, err: err}
 	}()
 
-	go func() {
-		offTimeout := timeout
-		if offTimeout <= 0 || offTimeout > 2500*time.Millisecond {
-			offTimeout = 2500 * time.Millisecond
+	// Pre-fire official NextTrace query in parallel ONLY for known backbone IP prefixes
+	// so we avoid flooding NextTrace's WebSocket with 15 simultaneous requests on high-RTT links.
+	var officialCh chan officialQueryResult
+	startOfficial := func(budget time.Duration) {
+		if officialCh != nil {
+			return
 		}
-		geo, err := officialGeoSourceFn(ip, offTimeout, lang, maptrace)
-		officialCh <- officialQueryResult{geo: geo, err: err}
-	}()
+		officialCh = make(chan officialQueryResult, 1)
+		go func() {
+			geo, err := officialGeoSourceFn(ip, budget, lang, maptrace)
+			officialCh <- officialQueryResult{geo: geo, err: err}
+		}()
+	}
+
+	if hasBackboneIPPrefix(ip) {
+		startOfficial(timeout)
+	}
 
 	cRes := <-customCh
 
-	var oRes officialQueryResult
-	grace := hybridOfficialGraceWindow
-	if timeout > 0 && timeout < grace {
-		grace = timeout
+	// Decide whether this hop actually benefits from official NextTrace router calibration.
+	needOfficial := cRes.err != nil || cRes.geo == nil ||
+		hasBackboneIPPrefix(ip) ||
+		isBackboneHop(ip, cRes.geo.Asnumber, "", cRes.geo.Isp) ||
+		isChinaHQCentroid(cRes.geo) ||
+		(cRes.raw != nil && cRes.raw.IsAnycast)
+
+	if !needOfficial {
+		return cRes.geo, nil
 	}
-	timer := time.NewTimer(grace)
+
+	// Keep strictly inside trace.go's attemptCtx deadline (leave 150ms safety margin)
+	// so a slow official response never cancels a valid custom API result.
+	remaining := timeout - time.Since(start) - 150*time.Millisecond
+	if remaining < 300*time.Millisecond {
+		if cRes.err == nil && cRes.geo != nil {
+			return cRes.geo, nil
+		}
+		remaining = 1500 * time.Millisecond
+	}
+
+	startOfficial(remaining)
+
+	var oRes officialQueryResult
+	timer := time.NewTimer(remaining)
 	select {
 	case oRes = <-officialCh:
 		timer.Stop()
@@ -284,7 +324,7 @@ func preferOfficialLocation(ip string, customGeo, officialGeo *IPGeoData, rawCus
 	return false
 }
 
-func isBackboneHop(ip, customASN, officialASN, isp string) bool {
+func hasBackboneIPPrefix(ip string) bool {
 	trimmedIP := strings.TrimSpace(ip)
 	for _, prefix := range []string{
 		"221.183.", "111.24.", "223.120.",
@@ -294,6 +334,13 @@ func isBackboneHop(ip, customASN, officialASN, isp string) bool {
 		if strings.HasPrefix(trimmedIP, prefix) {
 			return true
 		}
+	}
+	return false
+}
+
+func isBackboneHop(ip, customASN, officialASN, isp string) bool {
+	if hasBackboneIPPrefix(ip) {
+		return true
 	}
 	if strings.Contains(strings.ToLower(isp), "backbone") {
 		return true
@@ -740,6 +787,14 @@ func formatWhoisDomain(domain string) string {
 
 func normalizeRegionName(name string) string {
 	s := strings.TrimSpace(name)
+	switch s {
+	case "东京都":
+		return "东京"
+	case "大阪府":
+		return "大阪"
+	case "京都府":
+		return "京都"
+	}
 	for _, suffix := range []string{
 		"维吾尔自治区", "壮族自治区", "回族自治区", "自治区", "特别行政区", "省", "市",
 	} {
@@ -752,6 +807,14 @@ func normalizeRegionName(name string) string {
 
 func normalizeCityName(name string) string {
 	s := strings.TrimSpace(name)
+	switch s {
+	case "东京都":
+		return "东京"
+	case "大阪府":
+		return "大阪"
+	case "京都府":
+		return "京都"
+	}
 	for _, suffix := range []string{"特别行政区", "自治州", "地区", "市"} {
 		if strings.HasSuffix(s, suffix) && len([]rune(s)) > len([]rune(suffix))+1 {
 			return strings.TrimSuffix(s, suffix)
